@@ -121,7 +121,7 @@ PDESCommunicator *pdes_comm_create(const char *shm_send_name,
 
 Message create_message(const uint8_t *data, size_t len, uint8_t type, uint64_t ts_ns)
 {
-    Message msg;
+    Message msg = {0};
     msg.ts_ns = ts_ns;
     msg.len   = (uint32_t)len;
     msg.type  = type;
@@ -178,9 +178,9 @@ int pdes_comm_send(PDESCommunicator *comm, Message *msg)
 
     qatomic_set_mb(&ring->write_idx, next_write);
 
-    if(MSG_TYPE_NORMAL == msg->type){
-        printf("=========================== PDES Engine: Sent message of length %u and of type %u =========================== \n", msg->len, msg->type);
-    }
+    // if(MSG_TYPE_NORMAL == msg->type){
+    //     printf("=========================== PDES Engine: Sent message of length %u and of type %u =========================== \n", msg->len, msg->type);
+    // }
     return 0;
 }
 
@@ -201,9 +201,9 @@ int pdes_comm_recv(PDESCommunicator *comm, Message *msg){
 
     qatomic_set_mb(&ring->read_idx, (ring->read_idx + 1) % RING_SIZE);
 
-    if(MSG_TYPE_NORMAL == msg->type){
-        printf("=========================== PDES Engine: Received message of length %u and of type %u =========================== \n", msg->len, msg->type);
-    }
+    // if(MSG_TYPE_NORMAL == msg->type){
+    //     printf("=========================== PDES Engine: Received message of length %u and of type %u =========================== \n", msg->len, msg->type);
+    // }
     return msg->len;
 }
 

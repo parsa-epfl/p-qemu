@@ -4,7 +4,12 @@
 #include "qemu/main-loop.h"
 #include "sysemu/runstate.h"
 
+extern PDESWWT *singleton_wwt_engine = NULL;
 
+
+PDESWWT *get_singleton_wwt_engine(){
+    return singleton_wwt_engine;
+}
 
 int64_t get_current_virtual_for_sync_message(PDESEngine *engine) {
     return get_universal_virtual_time(engine);
@@ -16,8 +21,11 @@ PDESWWT *pdes_engine_wwt_create(
     bool sync,
     int64_t latencyns,
     PDESFinalRecvCallback cb, 
-    void *opaque
+    void *opaque,
+    bool master
 ){
+
+    assert(singleton_wwt_engine == NULL && "Singleton wwt engine already created");
     // Create WWT specific engine
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t time_to_setup = current_time + 1;
@@ -37,7 +45,8 @@ PDESWWT *pdes_engine_wwt_create(
         wwt,
         is_waiting_for_quanta,
         wwt,
-        time_to_setup
+        time_to_setup,
+        master
     );
     
 
@@ -60,11 +69,15 @@ PDESWWT *pdes_engine_wwt_create(
     timer_mod(wwt->setup_timer, time_to_setup);
 
 
-    // TODO implement should sync 
-    wwt->quantum_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *)quanta_sync, wwt);
-    // Schedule for first quantum which is based on latencyns
-    timer_mod(wwt->quantum_timer, current_time + wwt->quantum_ns);
+    // TODO implement should sync
+    if (wwt->should_sync){
+        // TODO this condition should be before and should have a special setting that skips things when not synced
+        wwt->quantum_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *)quanta_sync, wwt);
+        // Schedule for first quantum which is based on latencyns
+        timer_mod(wwt->quantum_timer, current_time + wwt->quantum_ns);
+    }
 
+    singleton_wwt_engine = wwt;
     return wwt;
 }
 
@@ -91,12 +104,15 @@ void setup_wwt(PDESWWT *wwt_engine){
     printf("WWT: Setup called, sent initial sync message.\n");
 
 
-    pdes_pause(wwt_engine->engine);
+    if (wwt_engine->should_sync){
+        pdes_pause(wwt_engine->engine);
+    }
 
     printf("WWT: All neighbors finished setup.\n");
     // Reset for next quantum
     // TODO address the bug that may be caused without sync (as you can see multiple sync messages at once)
     wwt_engine->number_of_neighbors_finished = 0;
+    printf("WWT: Setup starting at virtual time %lu ns and universal time off: %lu ns.\n", current_time, get_universal_virtual_time(wwt_engine->engine));
 }
 
 void send_sync(PDESWWT *wwt_engine){
@@ -107,7 +123,12 @@ void finish_quantum(PDESWWT *wwt_engine){
     send_sync(wwt_engine);
 }
 int wwt_send(PDESWWT *wwt_engine, const uint8_t *data, size_t len){
-    Message msg = create_message(data, len, MSG_TYPE_NORMAL, get_universal_virtual_time(wwt_engine->engine) + (wwt_engine->latencyns)); 
+    int64_t current_virtual_time = get_universal_virtual_time(wwt_engine->engine);
+    int64_t scheduled_time = current_virtual_time + wwt_engine->latencyns;
+    // time difference in seconds
+    float time_diff_sec = (scheduled_time - current_virtual_time) / 1e9;
+    // printf("Message to be processed in %.3f seconds at virtual time %lu ns (current virtual time is %lu ns).\n", time_diff_sec, scheduled_time, current_virtual_time);
+    Message msg = create_message(data, len, MSG_TYPE_NORMAL, scheduled_time); 
     return pdes_engine_send(wwt_engine->engine, &msg);
 }
 
@@ -129,9 +150,9 @@ void wwt_recivied_callback(void *opaque, Message *msg){
         //     assert(false && "Received sync message with timestamp too far in the future or past");
         // }
 
-
+        // printf("WWT Engine received sync message, marking one neighbor as finished for current quantum.\n");
         wwt_engine->number_of_neighbors_finished += 1;
-    } else {
+    } else if (msg->type == MSG_TYPE_NORMAL){
         // Normal message, pass to final callback
         // Use message timestamp to process it later at correct virtual time
         MessageReceiveContext *ctx = g_new0(MessageReceiveContext, 1);
@@ -148,12 +169,18 @@ void wwt_recivied_callback(void *opaque, Message *msg){
             if (translated_time < current_virtual_time_translated) {
                 // Should not happen
                 printf("WWT Engine received message with timestamp %lu ns while current virtual time is %lu\n", translated_time, current_virtual_time_translated);
+                // TODO IMPORTANT address this properly later
                 assert(false && "Received message with timestamp in the past while should_sync is enabled");
             }
         }else{
             processing_time = (translated_time > current_virtual_time_translated + 1) ? translated_time : current_virtual_time_translated + 1;
         }
+        ctx->timestamp_ns = processing_time;
+        // calculate time diffrence in seconds (not ns) and print in how many seconds the message will be processed
+        float time_diff_sec = (processing_time - current_virtual_time_translated) / 1e9;
+        // printf("Message will be processed in %.3f seconds at virtual time %lu ns (current virtual time is %lu ns, translated message time is %lu ns).\n", time_diff_sec, processing_time, current_virtual_time_translated, translated_time);
         timer_mod(ctx->one_time_poll_timer, processing_time);
+        pdes_inflight_add(msg, processing_time);
 
         wwt_engine->recv_cb(wwt_engine->recv_opaque, msg->data, msg->len);
     }
@@ -165,6 +192,7 @@ bool is_waiting_for_quanta(PDESWWT *wwt_engine) {
     // as this thread can block polling, call message reading after each sleep
     pdes_engine_poll(wwt_engine->engine);
     bool waiting = wwt_engine->number_of_neighbors_finished < wwt_engine->number_of_neighbors;
+    waiting = waiting && wwt_engine->should_sync;
     if (waiting == false){
         pdes_play(wwt_engine->engine);
     }
@@ -175,16 +203,18 @@ bool is_waiting_for_quanta(PDESWWT *wwt_engine) {
 
 void quanta_sync(PDESWWT *wwt_engine){
     // Sends sync, pauses and waits for others sync, then resumes
+    // printf("WWT: Starting quantum sync at universal virtual time %lu ns.\n", get_universal_virtual_time(wwt_engine->engine));
     send_sync(wwt_engine);
 
     // same using is_waiting_for_quanta as setup, as its the same logic
     pdes_pause(wwt_engine->engine);
 
-
     // Schedule next quantum
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     timer_mod(wwt_engine->quantum_timer, current_time + wwt_engine->quantum_ns);
+    // printf("WWT: Quantum sync completed at universal virtual time %lu ns.\n", get_universal_virtual_time(wwt_engine->engine));
 
     // Reset for next quantum
     wwt_engine->number_of_neighbors_finished = 0;
+    
 }

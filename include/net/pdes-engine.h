@@ -46,10 +46,20 @@ struct PDESEngine {
     int64_t first_sync_virtual_time;
     int64_t base_time_diff;
 
-    bool drained;
+    // Checkpoint specific
+    int neighbour_drained;
+    QEMUTimer *drain_poll_timer;
+    bool checkpoint_in_progress;
+    QEMUTimer *checkpoint_initiate_timer;
+
 
     // WWT specific
     bool waiting_for_quanta;
+
+    // node specific
+    bool master;
+    int init_flag;
+    bool master_init;
 };
 
 PDESEngine *pdes_engine_create(
@@ -61,7 +71,8 @@ PDESEngine *pdes_engine_create(
     void *opaque,
     PauseStatusCallBack pause_status_cb,
     void *pause_status_opaque,
-    int64_t first_sync_virtual_time
+    int64_t first_sync_virtual_time,
+    bool master
 );
 void pdes_engine_destroy(PDESEngine *engine);
 int pdes_engine_send(PDESEngine *engine, Message *msg);
@@ -77,7 +88,7 @@ void pdes_play(void *opaque);
 // drain: Define the function to send everything to neighbours through singleton used for example when savingvm
 // TODO check how generalizable this is for more neighbours and the other strategies
 PDESEngine *get_singleton_engine();
-int pdes_drain(PDESEngine *engine);
+int pdes_drain(PDESEngine *engine, char * snapshot_name);
 
 
 
@@ -109,7 +120,8 @@ PDESWWT *pdes_engine_wwt_create(
     bool sync,
     int64_t latencyns,
     PDESFinalRecvCallback cb, 
-    void *opaque
+    void *opaque,
+    bool master
 );
 void setup_wwt(PDESWWT *wwt_engine);
 void send_sync(PDESWWT *wwt_engine);
@@ -131,10 +143,13 @@ struct MessageReceiveContext {
     void *recv_opaque;
     Message msg;
     QEMUTimer *one_time_poll_timer;
+    int64_t timestamp_ns;
 };
 
 void process_message_at_virtual_time(MessageReceiveContext *opaque);
 
 int64_t get_universal_virtual_time(PDESEngine *engine);
+PDESWWT *get_singleton_wwt_engine();
+int send_initiate_checkpoint_message(PDESEngine *engine);
 
 #endif

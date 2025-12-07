@@ -19,16 +19,16 @@ static void pdes_net_cleanup(NetClientState *nc) {
 }
 
 static ssize_t pdes_net_receive(NetClientState *nc, const uint8_t *buf, size_t size) {
-    printf("^^^^^^^^^^^^^^ PDES Netdev receive (request to send) called with packet of length %zu ^^^^^^^^^^^^^^ \n", size);
+    // printf("^^^^^^^^^^^^^^ PDES Netdev receive (request to send) called with packet of length %zu ^^^^^^^^^^^^^^ \n", size);
     PDESNetState *s = DO_UPCAST(PDESNetState, nc, nc);
     int ret = wwt_send(s->engine, buf, size);
-    printf("^^^^^^^^^^^^^^ PDES Netdev sending packet of length %zu with return value %d^^^^^^^^^^^^^^ \n", size, ret);   
+    // printf("^^^^^^^^^^^^^^ PDES Netdev sending packet of length %zu with return value %d^^^^^^^^^^^^^^ \n", size, ret);   
     return (ret < 0) ? ret : size;
 }
 
 static void pdes_recv_callback(void *opaque, const uint8_t *data, size_t len) {
     NetClientState *nc = opaque;
-    printf("^^^^^^^^^^^^^^ PDES Netdev received packet of length %zu^^^^^^^^^^^^^^ \n", len);
+    // printf("^^^^^^^^^^^^^^ PDES Netdev received packet of length %zu^^^^^^^^^^^^^^ \n", len);
     qemu_send_packet(nc, data, len);
 }
 
@@ -45,7 +45,7 @@ int net_init_pdes(const Netdev *netdev, const char *name, NetClientState *peer, 
     NetClientState *nc = qemu_new_net_client(&net_pdes_info, peer, "pdes", name);
     PDESNetState *s = DO_UPCAST(PDESNetState, nc, nc);
     
-    s->engine = pdes_engine_wwt_create(pdes_opts->shm_send, pdes_opts->shm_recv, pdes_opts->sync, pdes_opts->latencyns, pdes_recv_callback, nc);
+    s->engine = pdes_engine_wwt_create(pdes_opts->shm_send, pdes_opts->shm_recv, pdes_opts->sync, pdes_opts->latencyns, pdes_recv_callback, nc, pdes_opts->master);
 
 
 
