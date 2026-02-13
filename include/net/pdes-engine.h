@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "pdes-communicator.h"
 #include "qemu/timer.h"
+#include "migration/snapshot.h"
 
 typedef struct PDESEngine PDESEngine;
 typedef struct PDESWWT PDESWWT;
@@ -61,6 +62,9 @@ struct PDESEngine {
     bool master;
     int init_flag;
     bool master_init;
+
+    // V2 timer impl
+    QEMUBH *pause_bh;
 };
 
 PDESEngine *pdes_engine_create(
@@ -89,7 +93,7 @@ void pdes_play(void *opaque);
 // drain: Define the function to send everything to neighbours through singleton used for example when savingvm
 // TODO check how generalizable this is for more neighbours and the other strategies
 PDESEngine *get_singleton_engine();
-int pdes_drain(PDESEngine *engine, char * snapshot_name);
+int pdes_drain(PDESEngine *engine, char * snapshot_name, SnapshotFormat format);
 
 
 
@@ -112,6 +116,13 @@ struct PDESWWT{
     QEMUTimer *quantum_timer;
     GHashTable *sync_counts;
     uint64_t current_quantum_round;
+
+
+    
+    // V2 timer impl
+    // Timer to check sync status without blocking
+    QEMUTimer *sync_check_timer;
+    bool finished_quantum;
 
     
 };
@@ -155,5 +166,6 @@ PDESWWT *get_singleton_wwt_engine();
 int send_initiate_checkpoint_message(PDESEngine *engine);
 void sync_count_increment(GHashTable *table, uint64_t round);
 int sync_count_get(GHashTable *table, uint64_t round);
+void finish_initiate_checkpoint(PDESEngine *engine);
 
 #endif
