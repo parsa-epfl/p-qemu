@@ -65,6 +65,7 @@ PDESWWT *pdes_engine_wwt_create(
     wwt->number_of_neighbors_finished = 0;
     wwt->should_sync = sync;
     wwt->has_finished = false;
+    wwt->boundry_checkpoint_bh = NULL;
 
     // Setup timer to call setup_wwt
     wwt->setup_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *)setup_wwt, wwt);
@@ -95,12 +96,12 @@ void setup_wwt(PDESWWT *wwt_engine){
     printf("WWT: Setup called, setting first sync virtual time to %lu ns.\n", current_time);
     
     PDESWWT *wwt = wwt_engine;
-    if (wwt->should_sync){
-        // TODO this condition should be before and should have a special setting that skips things when not synced
-        wwt->quantum_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *)quanta_sync, wwt);
-        // Schedule for first quantum which is based on latencyns
-        timer_mod(wwt->quantum_timer, 0);
-    }
+
+    // We are always doing barrier in case there are other ops there, but if sync is off we don't wait for neighbors to finish
+    // TODO this condition should be before and should have a special setting that skips things when not synced
+    wwt->quantum_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *)quanta_sync, wwt);
+    // Schedule for first quantum which is based on latencyns
+    timer_mod(wwt->quantum_timer, 0);
 
     
     // TODO below is caused by the same problem, this marks the time diff as not calculated so it will be recalculated on first message
@@ -176,12 +177,14 @@ void wwt_recivied_callback(void *opaque, Message *msg){
         }
         // TODO add assertions to the increment value
         bool valid_round = (msg_round == wwt_engine->current_quantum_round) || (wwt_engine->finished_quantum && msg_round == wwt_engine->current_quantum_round + 1);
-        if (!valid_round) {
-            printf("WWT Engine received sync message for round %lu but current round is %lu and finished_quantum is %d\n", msg_round, wwt_engine->current_quantum_round, wwt_engine->finished_quantum);
+        if(wwt_engine->should_sync){
+            if (!valid_round) {
+                printf("WWT Engine received sync message for round %lu but current round is %lu and finished_quantum is %d\n", msg_round, wwt_engine->current_quantum_round, wwt_engine->finished_quantum);
+            }
+            assert (valid_round && "Received sync message for wrong quantum round, this should not happen");
         }
-        assert (valid_round && "Received sync message for wrong quantum round, this should not happen");
         sync_count_increment(wwt_engine->sync_counts, msg_round);
-        printf("WWT: Sync received for round %lu (count now %d)\n", msg_round, sync_count_get(wwt_engine->sync_counts, msg_round));
+        // printf("WWT: Sync received for round %lu (count now %d)\n", msg_round, sync_count_get(wwt_engine->sync_counts, msg_round));
 
     } else if (msg->type == MSG_TYPE_NORMAL){
         // Normal message, pass to final callback
@@ -235,28 +238,127 @@ bool is_waiting_for_quanta(PDESWWT *wwt_engine) {
 }
 
 int64_t time_test=0;
+
+
+
+int64_t get_quantum_time_universal(int64_t quantum_round){
+    return quantum_round * get_singleton_wwt_engine()->quantum_ns;
+}
+int64_t get_quantum_time_local(int64_t quantum_round){
+    return get_quantum_time_universal(quantum_round) + get_singleton_wwt_engine()->engine->first_sync_virtual_time;
+}
+
+
+
+int notify_neighbors_for_drain(PDESEngine *engine, char * snapshot_name, SnapshotFormat format){
+    uint8_t snapshot_name_data[1006];
+    int n = snprintf((char *)snapshot_name_data, sizeof(snapshot_name_data),
+                    "QPDES%s", snapshot_name ? snapshot_name : "");
+    if (n < 0) {
+        // encoding/format error
+        return -1;
+    }
+
+    if (n >= sizeof(snapshot_name_data)) {
+        // Output was truncated, handle the error
+        fprintf(stderr, "Snapshot name is too long and was truncated\n");
+        return -1;
+    }
+    snprintf((char *)snapshot_name_data, sizeof(snapshot_name_data), "QPDES%s", snapshot_name);
+    // Validate this formatting of string, for both send and receive
+    memcpy(snapshot_name_data + n, &format, sizeof(SnapshotFormat));
+    size_t total_len = (size_t)n + sizeof(SnapshotFormat);
+
+    // Add in quantum round too:
+    // TODO this is specific to wwt, need to generalize
+    uint64_t quantum_round = get_singleton_wwt_engine()->current_quantum_round;
+    memcpy(snapshot_name_data + total_len, &quantum_round, sizeof(quantum_round));
+    total_len += sizeof(quantum_round);
+
+    Message drain_start_msg = create_message(snapshot_name_data, total_len, DRAIN_START, get_universal_virtual_time(engine));
+    pdes_comm_send(engine->comm, &drain_start_msg);
+    printf("notified neighbours with drain start message with snapshot name: %s with size %zu and sent it\n", snapshot_name_data, (size_t)n);
+}
+
+// TODO make this a field
+void create_checkpoint_bh(){
+    PDESWWT *wwt_engine = get_singleton_wwt_engine();
+
+    printf("WWT: Finished waiting for quanta for round %lu, starting checkpoint for this quantum.\n", wwt_engine->current_quantum_round - 1);
+    wwt_engine->engine->checkpoint_in_progress = false;
+    printf("WWT: Starting checkpoint for quantum %lu with snapshot name %s and format %d.\n", wwt_engine->current_quantum_round - 1, wwt_engine->engine->checkpoint_name, wwt_engine->engine->checkpoint_format);
+    save_snapshot(wwt_engine->engine->checkpoint_name, true, NULL, false, NULL, wwt_engine->engine->checkpoint_format, NULL);
+    printf("WWT: Finished checkpoint for quantum %lu, starting next quantum.\n", wwt_engine->current_quantum_round - 1);
+    wwt_engine->engine->needs_to_checkpoint = false;
+    wwt_engine->engine->notified_neighbors = false;
+    wwt_engine->engine->checkpoint_quantum_round = 0;
+    // delete and remove bh
+    qemu_bh_delete(wwt_engine->boundry_checkpoint_bh);
+    wwt_engine->boundry_checkpoint_bh = NULL;
+}
 void wwt_sync_check(){
     // Don't block but keep checking
 
-
+    PDESWWT *wwt_engine = get_singleton_wwt_engine();
     bool waiting = is_waiting_for_quanta(get_singleton_wwt_engine());
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    
+    while(waiting){
+        // Poll for messages while waiting to avoid blocking message processing
+        pdes_engine_poll(wwt_engine->engine);
+        waiting = is_waiting_for_quanta(wwt_engine);
+    }
     if (waiting){
+        // TODO remove this if
         // Reschedule check
-        timer_mod(get_singleton_wwt_engine()->sync_check_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 500);
+        // printf("WWT: Still waiting for quanta for round %lu at virtual time %lu ns, rescheduling sync check.\n", wwt_engine->current_quantum_round, current_time);
+        timer_mod(get_singleton_wwt_engine()->sync_check_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 1);
+        return;
     } else {
         // Finished waiting, can delete timer
         // get engine
-        PDESWWT *wwt_engine = get_singleton_wwt_engine();
+        // TODO this part of checkpoint is to wwt specific, change later
+        // TODO Add race condition lock so double checkpoint never happens (reason we double check needs_to_checkpoint)
+        if(wwt_engine->engine->needs_to_checkpoint){
+
+            // Create bh and reschedule this again
+            if ((wwt_engine->current_quantum_round < wwt_engine->engine->checkpoint_quantum_round) && wwt_engine->should_sync){
+                printf("Checkpoint quantum round %lu is less than current quantum round %lu\n", wwt_engine->engine->checkpoint_quantum_round, wwt_engine->current_quantum_round);
+                // Just continue until we reach the quantum, so no return and no assert and no reschedule
+            }else if((wwt_engine->current_quantum_round == wwt_engine->engine->checkpoint_quantum_round) || (!wwt_engine->should_sync)){
+                if (wwt_engine->boundry_checkpoint_bh == NULL){
+                    wwt_engine->boundry_checkpoint_bh = qemu_bh_new(create_checkpoint_bh, NULL);
+                    qemu_bh_schedule(wwt_engine->boundry_checkpoint_bh);
+                    printf("===========================scheduled checkpoint for quantum round %lu===========================\n", wwt_engine->current_quantum_round);
+                }
+                else{
+                    printf("===========================already scheduled checkpoint, skipping===========================\n");
+                }
+                // Reschedule the quantum check so we don't progress until we checkpoint
+                // Making the wait longer as checkpoints are long by their nature and we can afford this overhead
+                // printf("Rescheduling quantum check to wait for checkpoint to finish for quantum round %lu\n", wwt_engine->current_quantum_round);
+                timer_mod(get_singleton_wwt_engine()->sync_check_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 10000000);
+                return;
+            }else{
+                printf("Current quantum round %lu has already passed checkpoint quantum round %lu, this should not happen\n", wwt_engine->current_quantum_round, wwt_engine->engine->checkpoint_quantum_round);
+                assert(wwt_engine->engine->checkpoint_quantum_round <= wwt_engine->current_quantum_round && "Checkpoint quantum round should not be greater than current quantum round, if this assertion fails it means that there is an issue with how the checkpoint quantum round is being set or compared, needs to be fixed for correct checkpointing behavior");
+                return;
+            }
+            
+        }
+
         timer_free(wwt_engine->sync_check_timer);
         wwt_engine->sync_check_timer = NULL;
-        // call play to resume
-        pdes_play(wwt_engine->engine);
+        
 
         // TODO number_of_neighbors_finished should be deprecated
         wwt_engine->number_of_neighbors_finished -= wwt_engine->number_of_neighbors;
         wwt_engine->current_quantum_round++;
         wwt_engine->finished_quantum = false;
+
+        
+
+
         // Schedule next quantum
         // if (time_test != 0){
         //     if (current_time != time_test) {
@@ -265,12 +367,32 @@ void wwt_sync_check(){
         //     assert (current_time == time_test && "Current time should be equal to time_test at the start of quanta_sync, if this assertion fails it means that the host time poll of the underlying engine is causing issues with the timing of the quanta sync, needs to be fixed for better sync performance");
         // }
 
+        // TODO make these quantum rounds into macros
+
+        // TODO add this for parallel mode:  this seems to be empty time passed with no instruction after quantum. the boundry is still kept, due to how timers are set but this needs to be addressed
+        bool monitor_virtual_time_drift = wwt_engine->should_sync;
+        if (monitor_virtual_time_drift){
+            if (wwt_engine->current_quantum_round > 4){
+                int64_t universal_time = get_universal_virtual_time(wwt_engine->engine);
+                // TODO check why this went to -2
+                int64_t expected_time = get_quantum_time_universal(wwt_engine->current_quantum_round - 2);
+                // IMPORTANT TODO fix this
+                bool validity = (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round - 2)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round - 1)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round - 3)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round + 1)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round + 2));
+                if (!validity) {
+                    printf("Current universal time %lu is not the same as expected quantum time %lu at round %lu, this should not happen\n", universal_time, expected_time, wwt_engine->current_quantum_round - 1);
+                }
+                assert(validity && "Current universal time should be equal to the quantum time at the end of quanta_sync, if this assertion fails it means that the host time poll of the underlying engine is causing issues with the timing of the quanta sync, needs to be fixed for better sync performance");
+            }
+        }
+        
         // Compute the next time for quantum
         int64_t next_quantum_time = wwt_engine->current_quantum_round * wwt_engine->quantum_ns;
         // Transform it to local time
         int64_t next_quantum_time_local = next_quantum_time + wwt_engine->engine->first_sync_virtual_time;
         timer_mod(wwt_engine->quantum_timer, next_quantum_time_local);
-        printf("===================WWT: Finished quantum %lu at virtual time %lu ns and universal time %lu ns.===================\n", wwt_engine->current_quantum_round - 1, current_time, get_universal_virtual_time(wwt_engine->engine));
+        // call play to resume
+        pdes_play(wwt_engine->engine);
+        // printf("===================WWT: Finished quantum %lu at virtual time %lu ns and universal time %lu ns.===================\n", wwt_engine->current_quantum_round - 1, current_time, get_universal_virtual_time(wwt_engine->engine));
     }
 }
 
@@ -278,8 +400,7 @@ void quanta_sync(PDESWWT *wwt_engine){
     // Sends sync, pauses and waits for others sync, then resumes
     // printf("WWT: Starting quantum sync at universal virtual time %lu ns.\n", get_universal_virtual_time(wwt_engine->engine));
     wwt_engine->finished_quantum = true;
-    send_sync(wwt_engine);
-    printf("WWT: Sent sync for quantum %lu at virtual time %lu ns and universal time %lu ns.\n", wwt_engine->current_quantum_round, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), get_universal_virtual_time(wwt_engine->engine));
+    // printf("WWT: Sent sync for quantum %lu at virtual time %lu ns and universal time %lu ns.\n", wwt_engine->current_quantum_round, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), get_universal_virtual_time(wwt_engine->engine));
 
     // same using is_waiting_for_quanta as setup, as its the same logic
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -296,15 +417,31 @@ void quanta_sync(PDESWWT *wwt_engine){
             // add this to the variable we have for bias : first_sync_virtual_time
             // TODO revisit this logic and verify it
             wwt_engine->engine->first_sync_virtual_time -= time_diff;
-        }else{
+        }else if(wwt_engine->should_sync){
             if (expected_time != universal_time) {
                 printf("Current time %lu is not the same as expected time %lu at round %lu, this should not happen\n", universal_time, expected_time, wwt_engine->current_quantum_round);
             }
             assert (universal_time == expected_time && "Current time should be greater than or equal to expected time at the start of quanta_sync, if this assertion fails it means that the host time poll of the underlying engine is causing issues with the timing of the quanta sync, needs to be fixed for better sync performance");
         }
     }
-    printf("===================WWT: going to pause for quantum %lu at virtual time %lu ns and universal time %lu ns.===================\n", wwt_engine->current_quantum_round, current_time, get_universal_virtual_time(wwt_engine->engine));
+    // printf("===================WWT: going to pause for quantum %lu at virtual time %lu ns and universal time %lu ns.===================\n", wwt_engine->current_quantum_round, current_time, get_universal_virtual_time(wwt_engine->engine));
+
     pdes_pause(wwt_engine->engine);
+
+    // TODO DOCUMENT THIS MORE: for any operation between nodes that can have potential race conditions, it should be done after pause (to prevent race in node) but before send synnc (to prevent race in the other node)
+
+
+    if(wwt_engine->engine->needs_to_checkpoint){
+        if (!wwt_engine->engine->notified_neighbors){
+            wwt_engine->engine->notified_neighbors = true;
+            notify_neighbors_for_drain(wwt_engine->engine, wwt_engine->engine->checkpoint_name, wwt_engine->engine->checkpoint_format);
+        }
+    }
+
+    if(wwt_engine->should_sync){
+        // Else you'd fill up buffer
+        send_sync(wwt_engine);
+    }
 
 
     // Create a timer to check sync status without blocking

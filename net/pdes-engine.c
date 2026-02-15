@@ -8,6 +8,7 @@
 #include "net/pdes-checkpoint.h"
 #include "migration/snapshot.h"
 #include "sysemu/cpu-timers.h"
+#include "hw/core/cpu.h"
 
 // TODO this should be generlized to multiple neighbours later
 // For now singleton pdes engine
@@ -65,6 +66,8 @@ PDESEngine *pdes_engine_create(
     engine->init_flag = 0;
     engine->master_init = false;
     engine->pause_bh = NULL;
+    engine->needs_to_checkpoint = false;
+    engine->notified_neighbors = false;
 
 
 
@@ -110,49 +113,6 @@ int pdes_engine_send(PDESEngine *engine, Message *msg) {
 }
 
 
-void initiate_checkpoint(void * opaque){
-
-    PDESEngine *engine = get_singleton_engine();
-    if (engine->master){
-        assert(false && "Master should not receive checkpoint initiation callback");
-    }
-    
-    // Just a temp function to test savevm during drain
-    Error *err = NULL;
-    printf("PDES Engine performing systemic snapshot save during drain...\n");
-
-    // Get snapshot name from msg data
-    Message * msg = (Message *)opaque;
-    char snapshot_name[1000];
-    // printf("initiate_checkpoint called with snapshot name: %s and message len: %u\n", msg->data, msg->len);
-    // memcpy(snapshot_name, msg->data, msg->len);
-
-    // TODO verify new snapshot name formatting and parsing, for both send and receive
-    size_t name_len = msg->len - sizeof(SnapshotFormat);
-    memcpy(snapshot_name, msg->data, name_len);
-    snapshot_name[name_len] = '\0'; // null-terminate if needed
-
-    SnapshotFormat format;
-    memcpy(&format, msg->data + name_len, sizeof(SnapshotFormat));
-
-
-    printf("current virtual time during checkpoint initiation: %lu ns\n", get_universal_virtual_time(get_singleton_engine()));
-
-    // As part of savesnap shot, qemu will pause things, and it will call drain, so by the time we send drain start message , everything is paused and there is nothing on the fly (spagetified due to qemu clock design)
-    save_snapshot(snapshot_name,
-                true, NULL, false, NULL, format, &err);
-    
-    printf("After 3 virtual time during checkpoint initiation: %lu ns\n", get_universal_virtual_time(get_singleton_engine()));
-    printf("PDES Engine completed systemic snapshot save during drain.\n");
-    g_free(msg);
-    qemu_bh_delete(engine->checkpoint_bh);
-    engine->checkpoint_bh = NULL;
-
-    if (err) {
-        error_reportf_err(err, "Error during temp snapshot save: ");
-        exit(1);
-    }
-}
 
 void initiate_checkpoint_master(void *context){
     printf("Master initiating checkpoint after receiving initiation message from neighbor...\n");
@@ -168,7 +128,20 @@ void initiate_checkpoint_master(void *context){
 
     return;
 }
-
+void set_checkpoint_values_for_master(){
+    // if master is ready to initiate checkpoint start it
+    PDESEngine *engine = get_singleton_engine();
+    printf("Master is already initialized, initiating checkpoint immediately.\n");
+    engine->needs_to_checkpoint = true;
+    engine->checkpoint_format = SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE;
+    // TODO this is specific to wwt, need to generalize later, maybe include this in the message
+    PDESWWT *wwt_engine = get_singleton_wwt_engine();
+    engine->checkpoint_quantum_round = wwt_engine->current_quantum_round; // this is specific to wwt, need to generalize later
+    char* snapshot_name = "init_warmed"; 
+    snprintf(engine->checkpoint_name, sizeof(engine->checkpoint_name), "%s", snapshot_name);
+    printf("Setting checkpoint values for master, snapshot name: %s, format: %d, quantum round: %lu\n", engine->checkpoint_name, engine->checkpoint_format, engine->checkpoint_quantum_round);
+    // For now skipping 
+}
 void process_message(PDESEngine *engine, Message *msg) {
 
     // Make sure the message goes up the chain before doing anything else
@@ -190,12 +163,32 @@ void process_message(PDESEngine *engine, Message *msg) {
             // TODO We will get stuck thanks to quanta, need to generalize later
             Message *msg_copy = g_new(Message, 1);
             *msg_copy = *msg;
+            
+            engine->needs_to_checkpoint = true;
 
-            // This is caused due not being able to call savevm from a dev. This solution causes problems for pause, hence using qemu_clock_run_all_timers/or specific run. TODO this needs to be fixed later
-            // engine->checkpoint_initiate_timer = timer_new_ns(QEMU_CLOCK_REALTIME, initiate_checkpoint, msg_copy);
-            // timer_mod(engine->checkpoint_initiate_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));   
-            engine->checkpoint_bh = qemu_bh_new(initiate_checkpoint, msg_copy);
-            qemu_bh_schedule(engine->checkpoint_bh);
+            // TODO verify new snapshot name formatting and parsing, for both send and receive
+            // TODO just turn this into a struct message
+            size_t name_len = msg->len - sizeof(SnapshotFormat) - sizeof(uint64_t);
+            memcpy(engine->checkpoint_name, msg->data, name_len);
+            engine->checkpoint_name[name_len] = '\0'; // null-terminate if needed
+
+            SnapshotFormat format;
+            memcpy(&format, msg->data + name_len, sizeof(SnapshotFormat));
+
+            // read quantum round too, for later use if needed
+            uint64_t quantum_round = 0;
+            if (msg->len >= sizeof(SnapshotFormat) + sizeof(uint64_t)) {
+                memcpy(&quantum_round, msg->data + name_len + sizeof(SnapshotFormat),sizeof(uint64_t));
+            }
+
+            engine->checkpoint_format = format;
+            engine->checkpoint_quantum_round = quantum_round;
+
+            printf("Parsed checkpoint initiation message, snapshot name: %s, format: %d, quantum round: %lu\n", engine->checkpoint_name, format, quantum_round);
+
+
+
+            
             
         }else{
             // This variable is only used for master, TODO maybe move this
@@ -211,14 +204,15 @@ void process_message(PDESEngine *engine, Message *msg) {
         printf("PDES Engine received checkpoint initiation message, initiating checkpoint.\n");
         engine->init_flag++;
         // TODO expand this into multiple nodes
-        if (engine->init_flag == 1 && engine->master){
-            if (engine->master_init){
-                // if master is ready to initiate checkpoint start it
-                printf("Master is already initialized, initiating checkpoint immediately.\n");
-                QEMUBH *bh = qemu_bh_new(initiate_checkpoint_master, NULL);
-                engine->checkpoint_bh = bh;
-                qemu_bh_schedule(bh);
+        if (engine->master){
+            printf("This is a master, checking if we can initiate checkpoint immediately or need to wait for next initiation message.\n");
+            if (engine->init_flag == 1 && engine->master_init){
+                set_checkpoint_values_for_master();
+            }else{
+                printf("Master received checkpoint initiation message, but master init flag is not set, marking master as ready and waiting for next checkpoint initiation message.\n");
             }
+        }else{
+            printf("Not a master, just returning after receiving checkpoint initiation message.\n");
         }
     }
 }
@@ -242,12 +236,14 @@ void pdes_engine_poll(void *opaque) {
         }
     }
     // TODO add a flag so that when calling this manually we don't reschedule again and again
-    schedule_poll(engine);
+    // schedule_poll(engine);
 }
 
 void schedule_poll(void *opaque){
+    // getting rid of poll here
+    printf("!!!!!!!!!!! should not be called TODO be removed !!!!!!!!!!!\n");
     PDESEngine *engine = opaque;
-    timer_mod(engine->msg_rec_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_HOST)+50000); // 5 microseconds
+    timer_mod(engine->msg_rec_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_HOST)+5000000);
 }
 
 void pdes_pause_bh(void *opaque){
@@ -261,6 +257,8 @@ void pdes_pause_bh(void *opaque){
 
 void pdes_pause(void *opaque){
     PDESEngine *engine = opaque;
+    
+
     engine->paused = true;
     // Create bh
     // Make sure bh is empty
@@ -274,6 +272,20 @@ void pdes_pause(void *opaque){
     assert(engine->pause_bh == NULL);
     engine->pause_bh = qemu_bh_new(pdes_pause_bh, engine);
     qemu_bh_schedule(engine->pause_bh);
+
+
+    
+
+    if (current_cpu == NULL){
+        // This can happen if we call pause before the CPU is created, in that case we just return and do nothing as there is nothing to pause yet
+        // printf("pdes_pause called but current_cpu is NULL, this can happen if pause is called before CPU is created, just returning without pausing.\n");
+        return;
+    }
+    
+
+    current_cpu->stop = true;
+    cpu_exit(current_cpu);
+
 
 
     return;
@@ -293,67 +305,21 @@ void pdes_play(void *opaque){
     return;
 }
 
+
 int pdes_drain(PDESEngine *engine, char * snapshot_name, SnapshotFormat format) {
-    // TODO list of things that should be turned off when no sync is needed
-    // TODO turn this based on connected neighbours later
-    // if (!engine->needs_sync){
-    //     // If sync is not needed, no drain is needed
-    //     return 0;
-    // }
+    
     if (engine->master){
         engine->checkpoint_in_progress = true;
    
     
 
-        // Create PDES start message for everyone lese
-        uint8_t snapshot_name_data[1006];
-        int n = snprintf((char *)snapshot_name_data, sizeof(snapshot_name_data),
-                        "QPDES%s", snapshot_name ? snapshot_name : "");
-        if (n < 0) {
-            // encoding/format error
-            return -1;
-        }
 
-        if (n >= sizeof(snapshot_name_data)) {
-            // Output was truncated, handle the error
-            fprintf(stderr, "Snapshot name is too long and was truncated\n");
-            return -1;
-        }
-        snprintf((char *)snapshot_name_data, sizeof(snapshot_name_data), "QPDES%s", snapshot_name);
-        // Validate this formatting of string, for both send and receive
-        memcpy(snapshot_name_data + n, &format, sizeof(SnapshotFormat));
-        size_t total_len = (size_t)n + sizeof(SnapshotFormat);
-
-        Message drain_start_msg = create_message(snapshot_name_data, total_len, DRAIN_START, get_universal_virtual_time(engine));
-        pdes_comm_send(engine->comm, &drain_start_msg);
-        printf("created drain start message with snapshot name: %s with size %zu and sent it\n", snapshot_name_data, (size_t)n);
-
-
-
-        // TODO make this more generalized
-        while (engine->neighbour_drained < 1){
-            // Send drain start message repeatedly until drained is true
-            usleep(1000); // Sleep for 1 ms
-            pdes_engine_poll(engine);
-        }
         
         Message drain_end_msg = create_message(NULL, 0, DRAIN_END, get_universal_virtual_time(engine));
         pdes_comm_send(engine->comm, &drain_end_msg);
         engine->neighbour_drained = 0;
 
         printf("Everyone has drained and finished checkpointing.\n");
-    }else{
-        // Just create an empty PDES start message
-        Message drain_start_msg = create_message(NULL, 0, DRAIN_START, get_universal_virtual_time(engine));
-        pdes_comm_send(engine->comm, &drain_start_msg);
-        printf("Sent drain start message to master, waiting for checkpoint to complete.\n");
-        // Wait until checkpoint is complete, which will be marked by checkpoint_in_progress to be false again
-        while (engine->checkpoint_in_progress){
-            printf("Checkpoint in progress, waiting... current virtual time: %lu ns\n", get_universal_virtual_time(engine));
-            usleep(100000); // Sleep for 100 ms
-            pdes_engine_poll(engine);
-        }
-        printf("Checkpoint completed, resuming execution.\n");
     }
     pdes_inflight_save_json(snapshot_name);
     return 0;
@@ -373,6 +339,8 @@ int send_initiate_checkpoint_message(PDESEngine *engine){
 
 void finish_initiate_checkpoint(PDESEngine *engine){
     printf("========================GOT signal for initiate_checkpoint========================\n");
+    // printf("+++++++++++++ Skipping checkpoint initiation because this is not implemented yet, just returning. +++++++++++++\n");
+    // return;
     if (engine->master){
         // This is master, we can start checkpoint immediately
         // TODO expand this to multiple nodes
@@ -382,10 +350,10 @@ void finish_initiate_checkpoint(PDESEngine *engine){
             printf("Master received checkpoint initiation message, initiating checkpoint immediately.\n");
             // pdes_drain(engine, "init_warmed", SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE);
 
-            // TODO remove this repetition
-            QEMUBH *bh = qemu_bh_new(initiate_checkpoint_master, NULL);
-            engine->checkpoint_bh = bh;
-            qemu_bh_schedule(bh);
+            // Make sure neighbors know they can checkpoint at end of quantum
+            // and set flags for our selves as well
+            set_checkpoint_values_for_master();
+            printf("Master sent drain start message for checkpoint initiation to neighbors, waiting for neighbors to drain and checkpoint.\n");
         }else{
             printf("Master received checkpoint initiation message, but init flag is not set, marking master as ready and waiting for next checkpoint initiation message.\n");
             return;
@@ -393,7 +361,6 @@ void finish_initiate_checkpoint(PDESEngine *engine){
     }else{
         int res = send_initiate_checkpoint_message(engine);
         assert (res == 0 && "Failed to send checkpoint initiation message to master");
-        vm_start();
         printf("Sent checkpoint initiation message to master, returning.\n");
     }
 }
