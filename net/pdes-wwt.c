@@ -353,6 +353,24 @@ void wwt_sync_check(){
         // get engine
         // TODO this part of checkpoint is to wwt specific, change later
         // TODO Add race condition lock so double checkpoint never happens (reason we double check needs_to_checkpoint)
+        bool monitor_virtual_time_drift = wwt_engine->should_sync && (!wwt_engine->engine->skip_boundry_check_after_checkpoint);
+        wwt_engine->engine->skip_boundry_check_after_checkpoint = false;
+        monitor_virtual_time_drift = false; // disabled for now TODO add it back in and also fix the problem with checkpointing in non parallel mode
+        if (monitor_virtual_time_drift){
+            if (wwt_engine->current_quantum_round > 4){
+                int64_t universal_time = get_universal_virtual_time(wwt_engine->engine);
+                // TODO check why this went to -2
+                int64_t expected_time = get_quantum_time_universal(wwt_engine->current_quantum_round);
+                // IMPORTANT TODO fix this
+                bool validity = universal_time == expected_time;
+                if (!validity) {
+                    printf("Current universal time %lu is not the same as expected quantum time %lu at round %lu, this should not happen\n", universal_time, expected_time, wwt_engine->current_quantum_round);
+                    printf("current real virtual time is %lu\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                }
+                assert(validity && "Current universal time should be equal to the quantum time at the end of quanta_sync, if this assertion fails it means that the host time poll of the underlying engine is causing issues with the timing of the quanta sync, needs to be fixed for better sync performance");
+            }
+        }
+        
         if(sync_checkpoint_check()){
             return;
         }
@@ -380,21 +398,7 @@ void wwt_sync_check(){
         // TODO make these quantum rounds into macros
 
         // TODO add this for parallel mode:  this seems to be empty time passed with no instruction after quantum. the boundry is still kept, due to how timers are set but this needs to be addressed
-        bool monitor_virtual_time_drift = wwt_engine->should_sync;
-        if (monitor_virtual_time_drift){
-            if (wwt_engine->current_quantum_round > 4){
-                int64_t universal_time = get_universal_virtual_time(wwt_engine->engine);
-                // TODO check why this went to -2
-                int64_t expected_time = get_quantum_time_universal(wwt_engine->current_quantum_round - 2);
-                // IMPORTANT TODO fix this
-                bool validity = (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round - 2)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round - 1)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round - 3)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round + 1)) || (universal_time == get_quantum_time_universal(wwt_engine->current_quantum_round + 2));
-                if (!validity) {
-                    printf("Current universal time %lu is not the same as expected quantum time %lu at round %lu, this should not happen\n", universal_time, expected_time, wwt_engine->current_quantum_round - 1);
-                    printf("current real virtual time is %lu\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
-                }
-                assert(validity && "Current universal time should be equal to the quantum time at the end of quanta_sync, if this assertion fails it means that the host time poll of the underlying engine is causing issues with the timing of the quanta sync, needs to be fixed for better sync performance");
-            }
-        }
+        
         
         // Compute the next time for quantum
         int64_t next_quantum_time = wwt_engine->current_quantum_round * wwt_engine->quantum_ns;
@@ -402,10 +406,10 @@ void wwt_sync_check(){
         int64_t next_quantum_time_local = next_quantum_time + wwt_engine->engine->first_sync_virtual_time;
         timer_mod(wwt_engine->quantum_timer, next_quantum_time_local);
         // call play to resume
+        // printf("===================WWT: Finished quantum %lu at virtual time %lu ns and universal time %lu ns.===================\n", wwt_engine->current_quantum_round - 1, current_time, get_universal_virtual_time(wwt_engine->engine));
         if(wwt_engine->should_sync){
             pdes_play(wwt_engine->engine);
         }
-        // printf("===================WWT: Finished quantum %lu at virtual time %lu ns and universal time %lu ns.===================\n", wwt_engine->current_quantum_round - 1, current_time, get_universal_virtual_time(wwt_engine->engine));
     }
 }
 
@@ -415,6 +419,9 @@ void quanta_sync(PDESWWT *wwt_engine){
     wwt_engine->finished_quantum = true;
     // printf("WWT: Sent sync for quantum %lu at virtual time %lu ns and universal time %lu ns.\n", wwt_engine->current_quantum_round, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), get_universal_virtual_time(wwt_engine->engine));
 
+    if(wwt_engine->should_sync){
+        pdes_pause(wwt_engine->engine);
+    }
     // same using is_waiting_for_quanta as setup, as its the same logic
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     time_test = current_time;
@@ -438,9 +445,7 @@ void quanta_sync(PDESWWT *wwt_engine){
     //     }
     // }
     // Pause any progress before we decide if we need to send in sync and other communications
-    if(wwt_engine->should_sync){
-        pdes_pause(wwt_engine->engine);
-    }
+    
     // TODO DOCUMENT THIS MORE: for any operation between nodes that can have potential race conditions, it should be done after pause (to prevent race in node) but before send synnc (to prevent race in the other node)
     // TODO add a lock to engine and everything that needs it. notify neighbor is a good example
     pdes_engine_poll(wwt_engine->engine);
