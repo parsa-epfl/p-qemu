@@ -306,13 +306,12 @@ static void *rr_cpu_thread_fn(void *arg)
             }
 
             // Find the maximum vtime and synchronize the time among all cores.
+            // `cpu` is NULL here (end of the round); walk the list from first_cpu.
             uint64_t max_vtime = 0;
-            for (int i = 0; i < rr_cpu_count(); i++) {
-                uint64_t vtime = cpu->vts;
-                if (vtime > max_vtime) {
-                    max_vtime = vtime;
+            for (CPUState *c = first_cpu; c; c = CPU_NEXT(c)) {
+                if (c->vts > max_vtime) {
+                    max_vtime = c->vts;
                 }
-                cpu = CPU_NEXT(cpu);
             }
 
             // Synchronize the time.
