@@ -37,6 +37,7 @@
 #include "qemu/main-loop.h"
 #include "block/aio.h"
 #include "qemu/dynamic_barrier.h"
+#include "migration/bxdb_checkpoint.h"
 
 
 // All cyan callback functions
@@ -262,6 +263,7 @@ bool qemu_plugin_register_flushing_local_tlb_cb(
 static void do_notify_fully_warmed_bh(void *opaque) {
   if (pdes_link_count() == 0) {
     save_snapshot("init_warmed", true, NULL, false, NULL, SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE, NULL);
+    bxdb_ckpt_shutdown();
     exit(0);  /* single-node: snapshot written synchronously above; clean-exit like the multi-node master does after init_warmed */
   } else {
     finish_initiate_checkpoint();
@@ -281,8 +283,10 @@ void qemu_plugin_notify_fully_warmed(void){
  * boundary and then drives a coordinated exit (CTRL_CKP_FINAL -> CTRL_READY/CTRL_CLEANUP), so we
  * just arm that on the master and return — exiting now would drop the last checkpoint (999-vs-1000). */
 void qemu_plugin_pdes_fw_complete(void){
-  if (pdes_link_count() == 0) exit(0);
+  if (pdes_link_count() == 0) { bxdb_ckpt_shutdown(); exit(0); }
   pdes_engine_fw_complete();
+}
+
 bool qemu_plugin_register_on_deliver_interrupt_cb(
     qemu_plugin_on_deliver_interrupt_cb_t cb) {
 
