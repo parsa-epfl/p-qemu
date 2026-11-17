@@ -118,7 +118,7 @@ uint32_t HELPER(check_and_deduce_quantum)(CPUArchState *env) {
 }
 
 void HELPER(set_instruction_count_for_quantum)(CPUArchState *env, uint32_t requirement) {
-    assert(quantum_enabled());
+    assert(quantum_enabled() || icount_enabled());   // emitted under the same condition in translator.c; icount uses the count in increase_target_cycle
     current_cpu->last_tb_instruction_count_for_quantum = requirement;
 }
 

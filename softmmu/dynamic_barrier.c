@@ -3,9 +3,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sched.h>
-#include "qemu/processor.h"
 
 #include "qemu/osdep.h"
+#include "qemu/processor.h"
 #include "qemu/dynamic_barrier.h"
 #include "hw/core/cpu.h"
 #include "hw/irq.h"
