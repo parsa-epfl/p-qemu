@@ -203,23 +203,13 @@ uint32_t dynamic_barrier_polling_wait(dynamic_barrier_polling_t *barrier, uint32
         barrier->current_cycle += quantum_size;
         bool broadcast_stop_request = 0;
 
-        if(!runstate_is_running()) {
-            // The machine is not running, so we can break.
-            *stop_request = 2;
-            dynamic_barrier_polling_release_lock(barrier);
-            return current_gen; // abandon the current quantum.
-        }
-
         /* MNQ cooperative pause: leader holds the global clock while engine->paused. Longest
          * wait in the system (a full peer-roundtrip) — relax/yield frees the host core with no
          * semantic change: the clock only advances after this loop, so the guest stays frozen. */
         uint64_t pause_spins = 0;
         while (pdes_engine_paused()) {
-            if (!runstate_is_running()) {
-                *stop_request = 2;
-                dynamic_barrier_polling_release_lock(barrier);
-                return current_gen;
-            }
+            // a pending machine stop (pause_all_vcpus) must get through: the main loop is blocked and cannot unpause us
+            if (barrier->stop_request) break;
             cpu_relax();
             if (++pause_spins == 10000) { sched_yield(); pause_spins = 0; }
         }
@@ -252,11 +242,12 @@ uint32_t dynamic_barrier_polling_wait(dynamic_barrier_polling_t *barrier, uint32
                     // Notify the main loop for the incoming snapshot event.
                     qemu_notify_event();
 
-                    // wait for the machine state to become suspended for VM.
-                    // TODO check if we need to still do this in single node (+ checkpointing on single node in general)
-                    // while (current_cpu->stop != true) {
-                    //     sched_yield();
-                    // }
+                    // single node: consume pause_all_vcpus' flag in this pass (main's behaviour); multi-node defers the savevm to the PDES round
+                    if (pdes_link_count() == 0) {
+                        while (barrier->stop_request == false) {
+                            sched_yield();
+                        }
+                    }
                 }
             }
             barrier->next_check_threshold += quantum_check_threshold;
