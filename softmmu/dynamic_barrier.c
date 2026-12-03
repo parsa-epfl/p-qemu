@@ -238,11 +238,10 @@ uint32_t dynamic_barrier_polling_wait(dynamic_barrier_polling_t *barrier, uint32
         if (barrier->next_check_threshold != 0 && barrier->current_cycle >= barrier->next_check_threshold) {
             if (pf_periodic_check_cb != NULL) {
                 if(pf_periodic_check_cb(quantum_check_threshold)) {
-                    broadcast_stop_request = 1;
                     // Notify the main loop for the incoming snapshot event.
                     qemu_notify_event();
 
-                    // single node: consume pause_all_vcpus' flag in this pass (main's behaviour); multi-node defers the savevm to the PDES round
+                    // only pause_all_vcpus' stop_request stops vCPUs: single node waits for the savevm's vm_stop here; with links the savevm is deferred to the PDES round and time must keep running
                     if (pdes_link_count() == 0) {
                         while (barrier->stop_request == false) {
                             sched_yield();
