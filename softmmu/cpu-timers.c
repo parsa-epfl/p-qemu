@@ -40,6 +40,7 @@
 #include "sysemu/cpu-timers.h"
 #include "sysemu/cpu-throttle.h"
 #include "timers-state.h"
+#include "net/pdes-engine.h"
 
 /* clock and ticks */
 
@@ -166,27 +167,40 @@ void cpu_disable_ticks(void)
                          &timers_state.vm_clock_lock);
 }
 
+static void quantum_run_due_timers(void);
+
 /*
- * Advance the quantum virtual clock by @delta_ps picoseconds.
+ * Advance the quantum virtual clock by @delta_ps picoseconds (first_cpu only).
  *
- * Called by first_cpu (the designated timekeeper) as it consumes its quantum
- * budget, both while executing (quantum_flush_current_stats) and while idle
- * (qemu_wait_io_event).  Only first_cpu must call this; other cores never
- * touch the global clock.  Working in picoseconds keeps the accumulation
- * free of the per-flush rounding that the nanosecond conversion would add.
+ * The clock never skips a QEMU_CLOCK_VIRTUAL deadline: the delta is applied in
+ * slices that land exactly on the next timer, which then runs there.  While the
+ * PDES engine is paused (WWT round barrier) the remainder stays pending so the
+ * clock sits on the boundary until pdes_play; it is applied on the next call.
  */
 void advance_quantum_time_ps(int64_t delta_ps) {
     assert(quantum_enabled());
 
-    seqlock_write_lock(&timers_state.vm_clock_seqlock,
-                       &timers_state.vm_clock_lock);
+    timers_state.quantum_pending_ps += delta_ps;
+    for (;;) {
+        quantum_run_due_timers();
+        if (timers_state.quantum_pending_ps <= 0 || pdes_engine_paused()) {
+            return;
+        }
+        int64_t step_ps = timers_state.quantum_pending_ps;
+        int64_t deadline_ns = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, QEMU_TIMER_ATTR_ALL);
+        if (deadline_ns > 0) {   // 0: a timer re-armed at now (already ran above); -1: no timer
+            step_ps = MIN(step_ps, deadline_ns * 1000 - timers_state.quantum_set_time_ps % 1000);
+        }
 
-    if (timers_state.cpu_ticks_enabled) {
-        timers_state.quantum_set_time_ps += delta_ps;
+        seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                           &timers_state.vm_clock_lock);
+        if (timers_state.cpu_ticks_enabled) {
+            timers_state.quantum_set_time_ps += step_ps;
+        }
+        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                             &timers_state.vm_clock_lock);
+        timers_state.quantum_pending_ps -= step_ps;
     }
-
-    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
-                         &timers_state.vm_clock_lock);
 }
 
 /*
@@ -195,9 +209,9 @@ void advance_quantum_time_ps(int64_t delta_ps) {
  * The clock tree is always scanned (there is no cached deadline), so this is
  * correct regardless of which core programmed the timer; it is deliberately
  * unoptimised for now.  The BQL is acquired around qemu_clock_run_timers()
- * unless the caller already holds it.  Intended to be driven by first_cpu.
+ * unless the caller already holds it.  Driven by advance_quantum_time_ps.
  */
-void quantum_run_due_timers(void) {
+static void quantum_run_due_timers(void) {
     if (qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, QEMU_TIMER_ATTR_ALL) != 0) {
         /* The soonest virtual timer is still in the future. */
         return;

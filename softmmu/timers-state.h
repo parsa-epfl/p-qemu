@@ -62,6 +62,8 @@ typedef struct TimersState {
      * when the virtual clock is read, so the accumulation itself is drift-free.
      */
     int64_t quantum_set_time_ps;
+    /* ps first_cpu already consumed but not yet applied: held back at a timer deadline / MNQ pause. */
+    int64_t quantum_pending_ps;
 
     /* Only written by TCG thread */
     int64_t qemu_icount;
