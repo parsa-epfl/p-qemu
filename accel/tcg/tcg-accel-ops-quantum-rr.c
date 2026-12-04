@@ -289,12 +289,10 @@ static void *quantum_rr_cpu_thread_fn(void *arg)
                 /*
                  * first_cpu is the timekeeper: bank the unused (idle) portion
                  * of its budget into the virtual clock so time still advances
-                 * when first_cpu is halted, then run any timer now due.  The
-                 * BQL is held here, so quantum_run_due_timers() won't relock.
+                 * when first_cpu is halted (due timers run inside).
                  */
                 if (cpu == first_cpu) {
                     advance_quantum_time_ps(cpu->quantum_budget_in_picosecond);
-                    quantum_run_due_timers();
                 }
             }
         }
