@@ -424,6 +424,9 @@ static void timerlist_rearm(QEMUTimerList *timer_list)
     if (icount_enabled() && timer_list->clock->type == QEMU_CLOCK_VIRTUAL) {
         icount_start_warp_timer();
     }
+    if (quantum_enabled() && timer_list->clock->type == QEMU_CLOCK_VIRTUAL) {
+        quantum_virtual_timers_changed();
+    }
     timerlist_notify(timer_list);
 }
 

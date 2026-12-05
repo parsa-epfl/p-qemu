@@ -169,6 +169,21 @@ void cpu_disable_ticks(void)
 
 static void quantum_run_due_timers(void);
 
+/* Set whenever a QEMU_CLOCK_VIRTUAL timer is armed (timerlist_rearm); cleared when the cache is refreshed. */
+static bool quantum_deadline_dirty = true;
+
+void quantum_virtual_timers_changed(void) {
+    qatomic_set(&quantum_deadline_dirty, true);
+}
+
+/* Clear the flag first: an arm racing with the query is either seen by the query or re-raises the flag. */
+static void quantum_refresh_next_deadline(void) {
+    qatomic_set(&quantum_deadline_dirty, false);
+    int64_t deadline_ns = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, QEMU_TIMER_ATTR_ALL);
+    timers_state.quantum_next_deadline_ps = deadline_ns < 0 ? -1 :
+        timers_state.quantum_set_time_ps + deadline_ns * 1000 - timers_state.quantum_set_time_ps % 1000;
+}
+
 /*
  * Advance the quantum virtual clock by @delta_ps picoseconds (first_cpu only).
  *
@@ -182,14 +197,24 @@ void advance_quantum_time_ps(int64_t delta_ps) {
 
     timers_state.quantum_pending_ps += delta_ps;
     for (;;) {
-        quantum_run_due_timers();
+        if (qatomic_read(&quantum_deadline_dirty)) {
+            quantum_refresh_next_deadline();
+        }
+        int64_t next_ps = timers_state.quantum_next_deadline_ps;   // -1: no timer
+        if (next_ps >= 0 && timers_state.quantum_set_time_ps >= next_ps) {   // due: run, then re-query (callbacks re-arm)
+            quantum_run_due_timers();
+            quantum_refresh_next_deadline();
+            next_ps = timers_state.quantum_next_deadline_ps;
+            if (next_ps >= 0 && timers_state.quantum_set_time_ps >= next_ps) {
+                next_ps = -1;   // re-armed at now: no cap this slice, as before
+            }
+        }
         if (timers_state.quantum_pending_ps <= 0 || pdes_engine_paused()) {
             return;
         }
         int64_t step_ps = timers_state.quantum_pending_ps;
-        int64_t deadline_ns = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, QEMU_TIMER_ATTR_ALL);
-        if (deadline_ns > 0) {   // 0: a timer re-armed at now (already ran above); -1: no timer
-            step_ps = MIN(step_ps, deadline_ns * 1000 - timers_state.quantum_set_time_ps % 1000);
+        if (next_ps >= 0) {
+            step_ps = MIN(step_ps, next_ps - timers_state.quantum_set_time_ps);
         }
 
         seqlock_write_lock(&timers_state.vm_clock_seqlock,
@@ -204,19 +229,12 @@ void advance_quantum_time_ps(int64_t delta_ps) {
 }
 
 /*
- * Run any QEMU_CLOCK_VIRTUAL timers that are due at the current virtual time.
- *
- * The clock tree is always scanned (there is no cached deadline), so this is
- * correct regardless of which core programmed the timer; it is deliberately
- * unoptimised for now.  The BQL is acquired around qemu_clock_run_timers()
+ * Run the QEMU_CLOCK_VIRTUAL timers due at the current virtual time; the caller
+ * (advance_quantum_time_ps) has just seen a zero deadline, so the clock tree is
+ * not re-queried here.  The BQL is acquired around qemu_clock_run_timers()
  * unless the caller already holds it.  Driven by advance_quantum_time_ps.
  */
 static void quantum_run_due_timers(void) {
-    if (qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL, QEMU_TIMER_ATTR_ALL) != 0) {
-        /* The soonest virtual timer is still in the future. */
-        return;
-    }
-
     bool need_lock = !qemu_mutex_iothread_locked();
     if (need_lock) {
         qemu_mutex_lock_iothread();

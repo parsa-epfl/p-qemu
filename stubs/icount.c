@@ -39,6 +39,10 @@ void icount_start_warp_timer(void)
 {
     abort();
 }
+void quantum_virtual_timers_changed(void)
+{
+    abort();
+}
 void icount_account_warp_timer(void)
 {
     abort();

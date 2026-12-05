@@ -76,6 +76,8 @@ void cpu_disable_ticks(void);
 
 /* Advance the quantum virtual clock by @delta_ps picoseconds (first_cpu only); lands on and runs every virtual timer on the way, holds the rest while PDES is paused. */
 void advance_quantum_time_ps(int64_t delta_ps);
+/* A QEMU_CLOCK_VIRTUAL timer was armed: the cached next deadline must be refreshed. */
+void quantum_virtual_timers_changed(void);
 
 /*
  * return the time elapsed in VM between vm_start and vm_stop.

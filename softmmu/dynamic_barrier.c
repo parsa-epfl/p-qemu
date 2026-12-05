@@ -178,8 +178,8 @@ static void dynamic_barrier_polling_acquire_lock(dynamic_barrier_polling_t *barr
     uint64_t spins = 0;
     while (atomic_load(&barrier->lock.now_serving) != my_ticket) {
         if (multi_node && pdes_engine_paused()) {
-            cpu_relax();
-            if (++spins == 10000) { sched_yield(); spins = 0; }
+            if (++spins < 1000) { cpu_relax(); continue; }
+            g_usleep(20);
         }
     }
 }
@@ -210,8 +210,8 @@ uint32_t dynamic_barrier_polling_wait(dynamic_barrier_polling_t *barrier, uint32
         while (pdes_engine_paused()) {
             // a pending machine stop (pause_all_vcpus) must get through: the main loop is blocked and cannot unpause us
             if (barrier->stop_request) break;
-            cpu_relax();
-            if (++pause_spins == 10000) { sched_yield(); pause_spins = 0; }
+            if (++pause_spins < 1000) { cpu_relax(); continue; }
+            g_usleep(20);
         }
 
         barrier->count = 0;
