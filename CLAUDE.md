@@ -41,7 +41,7 @@ The same sources are compiled into [../timing-qemu/](../timing-qemu/) — there 
 
 ### Snapshot integration
 
-Standard `savevm`/`loadvm` HMP commands work as-is, but `pdes_drain()` in `qemu-pdes/net/pdes-checkpoint.c` is invoked to drain pending PDES messages first, so distributed snapshots are coherent.
+Standard `savevm`/`loadvm` HMP commands work as-is, but `pdes_drain()` in `qemu-pdes/net/pdes-engine.c` is invoked to drain pending PDES messages first, so distributed snapshots are coherent.
 
 ### What's NOT QFlex-specific
 
