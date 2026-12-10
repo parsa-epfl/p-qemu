@@ -2986,7 +2986,6 @@ static bool is_incremental_format(SnapshotFormat format)
 bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
                   bool has_devices, strList *devices, SnapshotFormat format, Error **errp)
 {
-    printf("save_snapshot called with name=%s format=%d with number of inflight messages %d and format %d\n", name, format, pdes_inflight_count(), format);
     // TODO Need a cleaner way to force all savevms to go to boundry
     if (pdes_savevm_defer(name, format)){
         return false;
@@ -3070,14 +3069,12 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
     // Make sure you send and recieve everything that has been passed.
     // Based on the sync logic it should be ok if something is processed in between still 
     if (pdes_link_count() > 0) {
-        printf("Draining PDESEngine before snapshot\n");
+        printf("savevm %s: draining the PDES links\n", name ? name : "");
         int drain_res = pdes_drain(name, format);
         if (drain_res < 0){
-            printf("Failed to drain PDESEngine before snapshot, error code %d\n", drain_res);
-            return false;
+            error_setg(errp, "savevm %s: draining the PDES links failed (%d)", name ? name : "", drain_res);
+            goto the_end;
         }
-    }else{
-        printf("No PDESEngine found, skipping drain\n");
     }
     // By here everything that has been passed to the engine should be processed. now we just need to save the devices + timers
 
@@ -3101,7 +3098,6 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
         pstrcpy(sn->name, sizeof(sn->name), autoname);
     }
 
-    printf("=============================== savevm log 1 ===============================\n");
     switch (format) {
         case SNAPSHOT_FORMAT_INTERNAL_RAW: {
             f = qemu_fopen_bdrv(bs, 1);
@@ -3139,7 +3135,6 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
 
     }
 
-    printf("=============================== savevm log 2 ===============================\n");
     /* save the VM state */
     if (!f) {
         error_setg(errp, "Could not open VM state file");
@@ -3158,7 +3153,6 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
         clock_gettime(CLOCK_MONOTONIC_RAW, &t_dirty_snap_end);
     }
 
-    printf("=============================== savevm log 3 ===============================\n");
     clock_gettime(CLOCK_MONOTONIC_RAW, &t_savevm_fclose_start);
     ret = qemu_savevm_state(f, errp);
     vm_state_size = qemu_file_transferred_noflush(f);
@@ -3177,7 +3171,7 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
         goto the_end;
     }
 
-    printf("=============================== savevm log 4 ===============================\n");
+    printf("savevm %s: device state written\n", sn->name);
     clock_gettime(CLOCK_MONOTONIC_RAW, &t_mem_start);
 
     if (format == SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE ||
@@ -3218,7 +3212,7 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
         }
     }
 
-    printf("=============================== savevm log 5 ===============================\n");
+    printf("savevm %s: memory written\n", sn->name);
     clock_gettime(CLOCK_MONOTONIC_RAW, &t_mem_end);
 
     /* The bdrv_all_create_snapshot() call that follows acquires the AioContext
@@ -3248,7 +3242,7 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
 
     ret = 0;
 
-    printf("=============================== savevm log 6 ===============================\n");
+    printf("savevm %s: uarch state written\n", sn->name);
  the_end:
     if (ret == 0) {
         struct timespec t_now;
@@ -3303,7 +3297,8 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
         vm_start();
     }
     
-    printf("=============================== savevm log 7 ===============================\n");
+    // The completion line is what the interaction scripts and the harness wait for before `quit`.
+    printf("savevm %s: %s\n", sn->name, ret == 0 ? "complete" : "failed");
     return ret == 0;
 }
 
@@ -3586,7 +3581,9 @@ bool load_snapshot(const char *name, const char *vmstate,
                        "initialized at load — messages would be dropped", name);
             return false;
         }
-        printf("[CKPT-INFLIGHT] %s: engine not ready at load, no in-flight file - nothing to restore\n", name);
+        if (pdes_link_count() > 0) {
+            printf("[CKPT-INFLIGHT] %s: engine not ready at load, no in-flight file - nothing to restore\n", name);
+        }
     }
 
     /*

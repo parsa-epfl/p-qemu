@@ -262,7 +262,11 @@ bool qemu_plugin_register_flushing_local_tlb_cb(
 
 static void do_notify_fully_warmed_bh(void *opaque) {
   if (pdes_link_count() == 0) {
-    save_snapshot("init_warmed", true, NULL, false, NULL, SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE, NULL);
+    Error *err = NULL;
+    if (!save_snapshot("init_warmed", true, NULL, false, NULL, SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE, &err)) {
+      error_reportf_err(err, "init_warmed snapshot failed: ");
+      exit(1);
+    }
     bxdb_ckpt_shutdown();
     exit(0);  /* single-node: snapshot written synchronously above; clean-exit like the multi-node master does after init_warmed */
   } else {
