@@ -62,6 +62,8 @@
   qemu_plugin_get_vcpu_target_time_ptr;
   qemu_plugin_get_vcpu_waiting_for_quantum_ptr;
   qemu_plugin_register_flushing_local_tlb_cb;
+  qemu_plugin_notify_fully_warmed;
+  qemu_plugin_pdes_fw_complete;
   qemu_plugin_register_on_deliver_interrupt_cb;
   qemu_plugin_register_on_deliver_interrupt_with_time_cb;
   qemu_plugin_register_plugin_quantum_generation_increment_variable;

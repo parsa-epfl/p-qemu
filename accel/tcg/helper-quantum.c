@@ -83,14 +83,11 @@ void quantum_flush_current_stats(CPUState *cpu)
      * first_cpu is the global timekeeper: fold its exact picosecond
      * consumption into the virtual clock.  No /1000 here, so the global clock
      * stays free of the per-flush rounding that vts still carries.
-     *
-     * It then runs any virtual timer that just came due.  Doing this here
-     * rather than in the check_and_deduce_quantum helper also covers the
-     * TTBR-write flush path, so timers fire as soon as the clock crosses them.
+     * advance_quantum_time_ps runs the virtual timers the clock reaches; doing
+     * it here rather than in check_and_deduce_quantum also covers the TTBR-write flush path.
      */
     if (cpu == first_cpu) {
         advance_quantum_time_ps(required_picoseconds);
-        quantum_run_due_timers();
     }
 }
 
@@ -118,7 +115,7 @@ uint32_t HELPER(check_and_deduce_quantum)(CPUArchState *env) {
 }
 
 void HELPER(set_instruction_count_for_quantum)(CPUArchState *env, uint32_t requirement) {
-    assert(quantum_enabled());
+    assert(quantum_enabled() || icount_enabled());   // emitted under the same condition in translator.c; icount uses the count in increase_target_cycle
     current_cpu->last_tb_instruction_count_for_quantum = requirement;
 }
 

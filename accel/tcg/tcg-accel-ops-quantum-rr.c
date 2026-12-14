@@ -25,6 +25,7 @@
 #include "qemu/guest-random.h"
 #include "qemu/log.h"
 #include "qemu/plugin-pf.h"
+#include "net/pdes-engine.h"
 #include "exec/exec-all.h"
 #include "tcg/tcg.h"
 #include "tcg-accel-ops.h"
@@ -288,12 +289,10 @@ static void *quantum_rr_cpu_thread_fn(void *arg)
                 /*
                  * first_cpu is the timekeeper: bank the unused (idle) portion
                  * of its budget into the virtual clock so time still advances
-                 * when first_cpu is halted, then run any timer now due.  The
-                 * BQL is held here, so quantum_run_due_timers() won't relock.
+                 * when first_cpu is halted (due timers run inside).
                  */
                 if (cpu == first_cpu) {
                     advance_quantum_time_ps(cpu->quantum_budget_in_picosecond);
-                    quantum_run_due_timers();
                 }
             }
         }
@@ -315,11 +314,14 @@ static void *quantum_rr_cpu_thread_fn(void *arg)
                 if (pf_periodic_check_cb) {
                     if (pf_periodic_check_cb(quantum_check_threshold)) {
                         qemu_notify_event();
-                        qemu_mutex_unlock_iothread();
-                        while (!all_cpu_has_stop_request()) {
-                            sched_yield();
+                        // with links the savevm is deferred to the PDES round; waiting for its vm_stop here would spin forever
+                        if (pdes_link_count() == 0) {
+                            qemu_mutex_unlock_iothread();
+                            while (!all_cpu_has_stop_request()) {
+                                sched_yield();
+                            }
+                            qemu_mutex_lock_iothread();
                         }
-                        qemu_mutex_lock_iothread();
                     }
                 }
                 next_check_threshold += quantum_check_threshold;

@@ -173,7 +173,6 @@ static void *mttcg_cpu_thread_fn(void *arg)
     cpu->enter_idle_time = 0;
     cpu->target_cycle_on_idle = 0;
     cpu->target_cycle_on_instruction = 0;
-    cpu->touched_timer_during_last_quantum = 0;
 
     cpu->sgi_sender_time_ns_valid = false;
     cpu->sgi_sender_remaining_time_ns = 0;
@@ -243,8 +242,7 @@ continue_to_run:
                     uint32_t new_generation = dynamic_barrier_polling_wait(
                         &quantum_barrier,
                         cpu->quantum_generation,
-                        &stop_request,
-                        cpu->touched_timer_during_last_quantum != 0
+                        &stop_request, false
                     );
 
                     cpu->waiting_for_quantum = 0;
@@ -254,14 +252,12 @@ continue_to_run:
                         cpu->quantum_generation += 1;
                         /* Budget is always one quantum of simulated time in ps. */
                         cpu->quantum_budget_in_picosecond += (int64_t)quantum_size * 1000;
-                        cpu->touched_timer_during_last_quantum = 0;
                         cpu->vts = cpu->quantum_generation * quantum_size;
                     } else {
                         // this means the vCPU quits due to the machine state change.
                         assert(new_generation == old_generation_low_32bit);
                         // clean the budget.
                         cpu->quantum_budget_in_picosecond = 0;
-                        cpu->touched_timer_during_last_quantum = 1; // force updating the timer.
                         cpu->quantum_budget_depleted = 1;
                         cpu->quantum_generation += 1;
                         cpu->vts = cpu->quantum_generation * quantum_size;
@@ -313,8 +309,7 @@ continue_to_run:
                     uint32_t new_generation = dynamic_barrier_polling_wait(
                         &quantum_barrier,
                         cpu->quantum_generation,
-                        &stop_request,
-                        cpu->touched_timer_during_last_quantum != 0
+                        &stop_request, false
                     );
 
                     cpu->waiting_for_quantum = 0;
@@ -324,14 +319,12 @@ continue_to_run:
                         cpu->quantum_generation += 1;
                         /* Budget is always one quantum of simulated time in ps. */
                         cpu->quantum_budget_in_picosecond += (int64_t)quantum_size * 1000;
-                        cpu->touched_timer_during_last_quantum = 0;
                         cpu->vts = cpu->quantum_generation * quantum_size;
                     } else {
                         // this means the vCPU quits due to the machine state change.
                         assert(new_generation == old_generation_low_32bit);
                         // clean the budget.
                         cpu->quantum_budget_in_picosecond = 0;
-                        cpu->touched_timer_during_last_quantum = 1; // force updating the timer.
                         cpu->quantum_budget_depleted = 1;
                         cpu->quantum_generation += 1;
                         cpu->vts = cpu->quantum_generation * quantum_size;
@@ -370,8 +363,7 @@ continue_to_run:
                 uint32_t new_generation = dynamic_barrier_polling_wait(
                     &quantum_barrier,
                     cpu->quantum_generation,
-                    &stop_request,
-                    cpu->touched_timer_during_last_quantum != 0
+                    &stop_request, false
                 );
 
                 cpu->waiting_for_quantum = 0;
@@ -393,14 +385,12 @@ continue_to_run:
                     cpu->quantum_generation += 1;
                     /* Budget is always one quantum of simulated time in ps. */
                     cpu->quantum_budget_in_picosecond += (int64_t)quantum_size * 1000;
-                    cpu->touched_timer_during_last_quantum = 0;
                     cpu->vts = cpu->quantum_generation * quantum_size;
                 } else {
                     // this means the vCPU quits due to the machine state change.
                     assert(new_generation == old_generation_low_32bit);
                     // clean the budget.
                     cpu->quantum_budget_in_picosecond = 0;
-                    cpu->touched_timer_during_last_quantum = 1; // force updating the timer.
                     cpu->quantum_budget_depleted = 1;
                     cpu->quantum_generation += 1;
                     cpu->vts = cpu->quantum_generation * quantum_size;

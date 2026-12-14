@@ -73,6 +73,7 @@
 #include "yank_functions.h"
 #include "sysemu/qtest.h"
 #include "options.h"
+#include "net/pdes-checkpoint.h"
 
 #include "qemu/plugin-pf.h"
 #include "migration/external_snapshot_util.h"
@@ -80,6 +81,8 @@
 #include "migration/raw_checkpoint.h"
 #include <fcntl.h>
 #include <sys/mman.h>
+
+#include "net/pdes-engine.h"
 
 const unsigned int postcopy_ram_discard_version;
 
@@ -2983,6 +2986,16 @@ static bool is_incremental_format(SnapshotFormat format)
 bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
                   bool has_devices, strList *devices, SnapshotFormat format, Error **errp)
 {
+    // TODO Need a cleaner way to force all savevms to go to boundry
+    if (pdes_savevm_defer(name, format)){
+        return false;
+    }
+
+    bool validate = validate_checkpoint(&name);
+    if (!validate){
+        return validate;
+    }
+ 
     BlockDriverState *bs;
     QEMUSnapshotInfo sn1, *sn = &sn1;
     int ret = -1, ret2;
@@ -3051,6 +3064,20 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
     bdrv_drain_all_begin();
 
     aio_context_acquire(aio_context);
+
+    
+    // Make sure you send and recieve everything that has been passed.
+    // Based on the sync logic it should be ok if something is processed in between still 
+    if (pdes_link_count() > 0) {
+        printf("savevm %s: draining the PDES links\n", name ? name : "");
+        int drain_res = pdes_drain(name, format);
+        if (drain_res < 0){
+            error_setg(errp, "savevm %s: draining the PDES links failed (%d)", name ? name : "", drain_res);
+            goto the_end;
+        }
+    }
+    // By here everything that has been passed to the engine should be processed. now we just need to save the devices + timers
+
 
     memset(sn, 0, sizeof(*sn));
 
@@ -3144,6 +3171,7 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
         goto the_end;
     }
 
+    printf("savevm %s: device state written\n", sn->name);
     clock_gettime(CLOCK_MONOTONIC_RAW, &t_mem_start);
 
     if (format == SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE ||
@@ -3184,6 +3212,7 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
         }
     }
 
+    printf("savevm %s: memory written\n", sn->name);
     clock_gettime(CLOCK_MONOTONIC_RAW, &t_mem_end);
 
     /* The bdrv_all_create_snapshot() call that follows acquires the AioContext
@@ -3213,6 +3242,7 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
 
     ret = 0;
 
+    printf("savevm %s: uarch state written\n", sn->name);
  the_end:
     if (ret == 0) {
         struct timespec t_now;
@@ -3266,6 +3296,9 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
     if (saved_vm_running) {
         vm_start();
     }
+    
+    // The completion line is what the interaction scripts and the harness wait for before `quit`.
+    printf("savevm %s: %s\n", sn->name, ret == 0 ? "complete" : "failed");
     return ret == 0;
 }
 
@@ -3528,6 +3561,29 @@ bool load_snapshot(const char *name, const char *vmstate,
         error_setg(errp, "This is a disk-only snapshot. Revert to it "
                    " offline using qemu-img");
         return false;
+    }
+
+    if (pdes_link_count() > 0){
+        // TODO make this usable by any strategy
+        int ret = pdes_engine_restore_inflight(name);
+        if (ret < 0) {
+            error_setg(errp, "Failed to restore in-flight operations for the snapshot");
+            return false;
+        }
+    } else {
+        // No engine to restore into. Fine when the snapshot saved nothing — but if an in-flight
+        // file EXISTS, skipping would silently drop those messages: fail the load instead.
+        char *inflight_file = get_json_file_name(name);
+        bool have_inflight = g_file_test(inflight_file, G_FILE_TEST_IS_REGULAR);
+        g_free(inflight_file);
+        if (have_inflight) {
+            error_setg(errp, "[CKPT-INFLIGHT] %s: in-flight file exists but PDES engine is not "
+                       "initialized at load — messages would be dropped", name);
+            return false;
+        }
+        if (pdes_link_count() > 0) {
+            printf("[CKPT-INFLIGHT] %s: engine not ready at load, no in-flight file - nothing to restore\n", name);
+        }
     }
 
     /*

@@ -40,6 +40,7 @@
 #include "tcg-accel-ops-rr.h"
 #include "tcg-accel-ops-icount.h"
 #include "qemu/plugin-pf.h"
+#include "net/pdes-engine.h"
 
 /* Kick all RR vCPUs */
 void rr_kick_vcpu_thread(CPUState *unused)
@@ -267,6 +268,11 @@ static void *rr_cpu_thread_fn(void *arg)
             if (icount_switch_period != 0) {
                 cpu_budget = icount_switch_period > original_budget ? original_budget : icount_switch_period;
             }
+
+            /* MNQ cooperative pause: zero the per-round budget while engine->paused. */
+            if (pdes_engine_paused()) {
+                cpu_budget = 0;
+            }
         }
 
         replay_mutex_unlock();
@@ -275,9 +281,11 @@ static void *rr_cpu_thread_fn(void *arg)
             cycle += cpu_budget;
             if (icount_checking_period != 0 && cycle >= next_check_threshold) {
                 if (pf_periodic_check_cb) {
-                    if(pf_periodic_check_cb(icount_checking_period)) {
-                        pause_all_vcpus();
-                    };
+                    /* Returning true used to call pause_all_vcpus(), but that
+                     * pairs with vm_start() — and our cooperative pdes_play no
+                     * longer calls vm_start. Cooperative pause via engine->paused
+                     * handles synchronization; savevm path itself does vm_stop. */
+                    (void)pf_periodic_check_cb(icount_checking_period);
                 }
                 next_check_threshold += icount_checking_period;
             }
@@ -298,13 +306,12 @@ static void *rr_cpu_thread_fn(void *arg)
             }
 
             // Find the maximum vtime and synchronize the time among all cores.
+            // `cpu` is NULL here (end of the round); walk the list from first_cpu.
             uint64_t max_vtime = 0;
-            for (int i = 0; i < rr_cpu_count(); i++) {
-                uint64_t vtime = cpu->vts;
-                if (vtime > max_vtime) {
-                    max_vtime = vtime;
+            for (CPUState *c = first_cpu; c; c = CPU_NEXT(c)) {
+                if (c->vts > max_vtime) {
+                    max_vtime = c->vts;
                 }
-                cpu = CPU_NEXT(cpu);
             }
 
             // Synchronize the time.

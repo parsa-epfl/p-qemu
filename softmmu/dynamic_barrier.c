@@ -2,8 +2,10 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <sched.h>
 
 #include "qemu/osdep.h"
+#include "qemu/processor.h"
 #include "qemu/dynamic_barrier.h"
 #include "hw/core/cpu.h"
 #include "hw/irq.h"
@@ -14,6 +16,7 @@
 #include "sysemu/runstate.h"
 #include "sysemu/quantum.h"
 #include "qemu/plugin-pf.h"
+#include "net/pdes-engine.h"
 
 
 typedef struct delayed_interrupt_info {
@@ -167,8 +170,17 @@ int dynamic_barrier_polling_destroy(dynamic_barrier_polling_t *barrier) {
 
 static void dynamic_barrier_polling_acquire_lock(dynamic_barrier_polling_t *barrier) {
     uint64_t my_ticket = atomic_fetch_add(&barrier->lock.next_ticket, 1);
+    // Relax/yield ONLY while an MNQ pause is in force: the leader then parks holding this lock
+    // for a full peer-roundtrip and N-1 waiters would burn host cores. Every other wait (single
+    // node: engine==NULL; multi-node outside a pause) keeps the original pure spin, so existing
+    // PWQ paths are untouched.
+    bool multi_node = pdes_link_count() > 0;
+    uint64_t spins = 0;
     while (atomic_load(&barrier->lock.now_serving) != my_ticket) {
-        // do nothing
+        if (multi_node && pdes_engine_paused()) {
+            if (++spins < 1000) { cpu_relax(); continue; }
+            g_usleep(20);
+        }
     }
 }
 
@@ -190,6 +202,18 @@ uint32_t dynamic_barrier_polling_wait(dynamic_barrier_polling_t *barrier, uint32
     if (waiting_count == barrier->threshold - 1) {
         barrier->current_cycle += quantum_size;
         bool broadcast_stop_request = 0;
+
+        /* MNQ cooperative pause: leader holds the global clock while engine->paused. Longest
+         * wait in the system (a full peer-roundtrip) — relax/yield frees the host core with no
+         * semantic change: the clock only advances after this loop, so the guest stays frozen. */
+        uint64_t pause_spins = 0;
+        while (pdes_engine_paused()) {
+            // a pending machine stop (pause_all_vcpus) must get through: the main loop is blocked and cannot unpause us
+            if (barrier->stop_request) break;
+            if (++pause_spins < 1000) { cpu_relax(); continue; }
+            g_usleep(20);
+        }
+
         barrier->count = 0;
 
         /*
@@ -214,13 +238,14 @@ uint32_t dynamic_barrier_polling_wait(dynamic_barrier_polling_t *barrier, uint32
         if (barrier->next_check_threshold != 0 && barrier->current_cycle >= barrier->next_check_threshold) {
             if (pf_periodic_check_cb != NULL) {
                 if(pf_periodic_check_cb(quantum_check_threshold)) {
-                    broadcast_stop_request = 1;
                     // Notify the main loop for the incoming snapshot event.
                     qemu_notify_event();
 
-                    // wait for the machine state to become suspended for VM.
-                    while (barrier->stop_request == false) {
-                        sched_yield();
+                    // only pause_all_vcpus' stop_request stops vCPUs: single node waits for the savevm's vm_stop here; with links the savevm is deferred to the PDES round and time must keep running
+                    if (pdes_link_count() == 0) {
+                        while (barrier->stop_request == false) {
+                            sched_yield();
+                        }
                     }
                 }
             }
